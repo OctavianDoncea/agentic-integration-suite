@@ -71,6 +71,7 @@ def test_disabled_without_a_configured_key(wire):
 def test_rejects_a_wrong_key(agent_key, wire):
     wire['client'] = FakeChatClient([])
     assert post({'prompt': 'hi'}, key='wrong').status_code == 401
+    assert post({'prompt': 'hi'}, key='x' * 64).status_code == 401
     assert post({'prompt': 'hi'}, key=None).status_code == 401
 
 def test_posts_to_slack_end_to_end(agent_key, wire, slack_factory):

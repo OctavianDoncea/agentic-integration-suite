@@ -1,6 +1,5 @@
 """FastAPI application: Slack install and OAuth callback endpoints, handles events"""
 from __future__ import annotations
-import hmac
 import logging
 import json
 from fastapi import Depends, FastAPI, Query, Request, Header, HTTPException, Path
@@ -15,6 +14,7 @@ from agentic_suite.integrations.slack.signature import check_slack_signature, SI
 from agentic_suite.integrations.slack.events import dispatcher, deduplicator
 from agentic_suite.logging_config import configure_logging
 from agentic_suite.agents.context import resolve_team_id
+from agentic_suite.agents.keys import secrets_equal
 from agentic_suite.agents.executor import ToolExecutor
 from agentic_suite.agents.loop import run_agent
 from agentic_suite.agents.registry import build_live_registry
@@ -129,7 +129,7 @@ def require_agent_key(x_agent_key: str | None = Header(default=None)) -> None:
     if not expected:
         raise HTTPException(status_code=503, detail='Agent endpoint disabled: AGENT_API_KEY is not set.')
 
-    if not x_agent_key or not hmac.compare_digest(x_agent_key.encode(), expected.encode()):
+    if not x_agent_key or not secrets_equal(x_agent_key, expected):
         raise HTTPException(status_code=401, detail='Invalid or missing X-Agent-Key header.')
 
 class AgentRunRequest(BaseModel):

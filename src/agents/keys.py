@@ -25,6 +25,10 @@ def _aware(value: datetime) -> datetime:
 def hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.encode('utf-8')).hexdigest()
 
+def secrets_equal(left: str, right: str) -> bool:
+    """Constant time compare that stays defined when the two values differ in length."""
+    return hmac.compare_digest(hash_secret(left), hash_secret(right))
+
 _DUMMY_HASH = hash_secret('not-a-real-secret')
 
 def parse_key(presented: str) -> tuple[str, str] | None:
@@ -69,7 +73,7 @@ def authenticate(session: Session, presented: str, *, now: datetime | None = Non
     row = session.get(AgentApiKey, parsed[0]) if parsed else None
     secret = parsed[1] if parsed else ''
     expected = row.key_hash if row is not None else _DUMMY_HASH
-    matches = hmac.compare_digest(hash_secret(secret), expected)
+    matches = secrets_equal(hash_secret(secret), expected)
 
     if row is None or not matches or row.revoked_at is not None:
         return None
