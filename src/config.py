@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     openai_compat_adapt_schema: bool = False
 
     agent_run_store_content: bool = True
+    agent_rate_limit_per_minute: int = 10
+    agent_daily_run_limit: int = 200
 
     @field_validator("app_base_url")
     def _strip_trailing_slash(cls, value: str) -> str:

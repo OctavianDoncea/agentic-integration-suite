@@ -24,7 +24,9 @@ FAKE_ENV = {
     'OPENAI_COMPAT_BASE_URL': '',
     'OPENAI_COMPAT_API_KEY': '',
     'OPENAI_COMPAT_ADAPT_SCHEMA': 'false',
-    'AGENT_RUN_STORE_CONTENT': 'true'
+    'AGENT_RUN_STORE_CONTENT': 'true',
+    'AGENT_RATE_LIMIT_PER_MINUTE': '10',
+    'AGENT_DAILY_RUN_LIMIT': '200'
 }
 
 @pytest.fixture(autouse=True)
