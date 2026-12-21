@@ -8,7 +8,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone, timedelta
 from typing import Any
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, func
 from sqlalchemy.orm import Session
 from agentic_suite.agents.loop import AgentStep, RunTrace
 from agentic_suite.agents.models import AgentRun
@@ -47,7 +47,8 @@ def step_record(step: AgentStep, store_content: bool) -> dict[str, Any]:
     return record
 
 def record_run(session: Session, *, run_id: str, prompt: str, trace: RunTrace, status: str, model: str, provider: str | None, final_text: str | None,
-    error_type: str | None, team_id: str | None, allow_writes: bool, write_tools: list[str] | None, store_content: bool, now: datetime | None = None
+    error_type: str | None, team_id: str | None, allow_writes: bool, write_tools: list[str] | None, store_content: bool, api_key_id: str | None = None, 
+    api_key_label: str | None = None, now: datetime | None = None
 ) -> AgentRun:
     """Add a run to the session. The caller commits."""
     usage = trace.usage
@@ -56,7 +57,8 @@ def record_run(session: Session, *, run_id: str, prompt: str, trace: RunTrace, s
         write_tools=sorted(write_tools) if write_tools is not None else None, prompt_sha256=hashlib.sha256(prompt.encode('utf-8')).hexdigest(),
         prompt_chars=len(prompt), prompt=prompt if store_content else None, final_text=final_text if store_content else None, error_type=error_type,
         steps=steps, tool_calls=len(steps), policy_stops=sum(1 for step in trace.steps if step.status in ('preview', 'blocked')),
-        model_calls=usage.model_calls, prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens, model_ms=usage.model_ms, duration_ms=usage.duration_ms
+        model_calls=usage.model_calls, prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens, model_ms=usage.model_ms, duration_ms=usage.duration_ms,
+        api_key_id=api_key_id, api_key_label=api_key_label
     )
     session.add(run)
     return run
@@ -75,14 +77,21 @@ def persist_run(session: Session, **fields: Any) -> str | None:
         return None
 
 # Reading
-def get_run(session: Session, run_id: str) -> AgentRun | None:
-    return session.get(AgentRun, run_id)
+def get_run(session: Session, run_id: str, api_key_id: str | None = None) -> AgentRun | None:
+    run = session.get(AgentRun, run_id)
 
-def list_runs(session: Session, *, limit: int = 20, status: str | None = None, before: datetime | None = None) -> list[AgentRun]:
+    if run is not None and api_key_id is not None and run.api_key_id != api_key_id:
+        return None
+
+    return run
+
+def list_runs(session: Session, *, limit: int = 20, status: str | None = None, before: datetime | None = None, api_key_id: str | None = None) -> list[AgentRun]:
     query = select(AgentRun).order_by(AgentRun.created_at.desc(), AgentRun.id.desc()).limit(limit)
 
     if status:
         query = query.where(AgentRun.status == status)
+    if api_key_id is not None:
+        query = query.where(AgentRun.api_key_id == api_key_id)
     if before:
         query = query.where(AgentRun.created_at < _aware(before))
 
@@ -96,6 +105,7 @@ def run_to_dict(run: AgentRun) -> dict[str, Any]:
         'model': run.model,
         'provider': run.provider,
         'team_id': run.team_id,
+        'api_key': {'id': run.api_key_id, 'label': run.api_key_label},
         'request': {
             'allow_writes': run.allow_writes,
             'write_tools': run.write_tools,
@@ -133,7 +143,8 @@ def run_summary(run: AgentRun) -> dict[str, Any]:
         'tool_calls': run.tool_calls,
         'policy_stops': run.policy_stops,
         'tokens': run.prompt_tokens + run.completion_tokens,
-        'duration_ms': round(run.duration_ms, 1)
+        'duration_ms': round(run.duration_ms, 1),
+        'api_key_label': run.api_key_label
     }
 
 def percentile(values: list[float], q: float) -> float | None:
@@ -145,11 +156,19 @@ def percentile(values: list[float], q: float) -> float | None:
 
     return ordered[rank - 1]
 
-def stats(session: Session, *, hours: int = 24, now: datetime | None = None) -> dict[str, Any]:
+def stats(session: Session, *, hours: int = 24, now: datetime | None = None, api_key_id: str | None = None) -> dict[str, Any]:
     since = (now or _utcnow()) - timedelta(hours=hours)
-    rows = session.execute(select(
-        AgentRun.status, AgentRun.model, AgentRun.prompt_tokens, AgentRun.completion_tokens, AgentRun.duration_ms, AgentRun.policy_stops
-    ).where(AgentRun.created_at >= since).order_by(AgentRun.created_at.desc()).limit(STATS_MAX_ROWS+1)).all()
+    query = (
+        select(AgentRun.status, AgentRun.model, AgentRun.prompt_tokens, AgentRun.completion_tokens, AgentRun.duration_ms, AgentRun.policy_stops)
+        .where(AgentRun.created_at >= since)
+        .order_by(AgentRun.created_at.desc())
+        .limit(STATS_MAX_ROWS + 1)
+    )
+
+    if api_key_id is not None:
+        query = query.where(AgentRun.api_key_id == api_key_id)
+    
+    rows = session.execute(query).all()
     truncated = len(rows) > STATS_MAX_ROWS
     rows = rows[:STATS_MAX_ROWS]
     by_model: dict[str, dict[str, int]] = {}
@@ -199,6 +218,11 @@ def main(argv: list[str] | None = None) -> None:
         deleted = prune_runs(session, older_than_days=args.days)
 
     print(f'Deleted {deleted} runs older than {args.days} days.')
+
+def count_runs_since(session: Session, api_key_id: str, since: datetime) -> int:
+    return (session.scalar(
+        select(func.count()).select_from(AgentRun).where(AgentRun.api_key_id == api_key_id, AgentRun.created_at >= _aware(since))
+    ) or 0)
 
 if __name__ == '__main__':
     main()
