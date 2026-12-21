@@ -2,7 +2,7 @@
 from __future__ import annotations
 import logging
 import json
-from fastapi import Depends, FastAPI, Query, Request, Header, HTTPException, Path
+from fastapi import Depends, FastAPI, Query, Request, Header, HTTPException, Path, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, PlainTextResponse
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field
@@ -19,6 +19,8 @@ from agentic_suite.agents.executor import ToolExecutor
 from agentic_suite.agents.loop import run_agent
 from agentic_suite.agents.registry import build_live_registry
 from agentic_suite.agents.policy import WritePolicy
+from agentic_suite.agents.auth import AuthenticatedKey, AuthError, authenticate_request
+from agentic_suite.agents.limits import Admitted, RateLimitExceeded, SlidingWindowLimiter, enforce_limits, log_event
 from agentic_suite.agents import run_store
 from agentic_suite.agents.loop import RunTrace
 from agentic_suite.clients.base import ChatClient
@@ -29,6 +31,7 @@ logger = logging.getLogger(__name__)
 configure_logging()
 
 app = FastAPI(title='Agentic Integration Suite', description='Tool-calling SDK, resilience middleware, and evaluation harness.')
+rate_limiter = SlidingWindowLimiter()
 
 @app.get('/health', tags=['ops'])
 async def health() -> dict[str, str]:
@@ -123,14 +126,27 @@ def get_chat_client() -> ChatClient:
     settings = get_settings()
     return make_chat_client(settings.agent_model or settings.groq_model_full)
 
-def require_agent_key(x_agent_key: str | None = Header(default=None)) -> None:
-    expected = get_settings().agent_api_key
+def get_rate_limiter() -> SlidingWindowLimiter:
+    return rate_limiter
 
-    if not expected:
-        raise HTTPException(status_code=503, detail='Agent endpoint disabled: AGENT_API_KEY is not set.')
+def require_agent_key(x_agent_key: str | None = Header(default=None), session: Session = Depends(get_session)) -> AuthenticatedKey:
+    try:
+        return authenticate_request(session, x_agent_key, get_settings())
+    except AuthError as exc:
+        log_event('agent_auth_failed', status=exc.status_code)
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
-    if not x_agent_key or not secrets_equal(x_agent_key, expected):
-        raise HTTPException(status_code=401, detail='Invalid or missing X-Agent-Key header.')
+def _scope(key: AuthenticatedKey) -> str | None:
+    return None if key.is_admin else key.id
+
+def _set_rate_headers(response: Response, admitted: Admitted) -> None:
+    if admitted.minute_limit:
+        response.headers['X-RateLimit-Limit'] = str(admitted.minute_limit)
+        response.headers['X-RateLimit-Remaining'] = str(admitted.minute_remaining)
+
+    if admitted.daily_limit:
+        response.headers['X-RateLimit-Daily-Limit'] = str(admitted.daily_limit)
+        response.headers['X-RateLimit-Daily-Remaining'] = str(admitted.daily_remaining)
 
 class AgentRunRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=2000)
@@ -139,11 +155,34 @@ class AgentRunRequest(BaseModel):
     write_tools: list[str] | None = Field(default=None, max_length=20)
 
 
-@app.post('/agent/run', tags=['agent'], dependencies=[Depends(require_agent_key)])
-async def agent_run(body: AgentRunRequest, session: Session = Depends(get_session), client: ChatClient = Depends(get_chat_client), executor: ToolExecutor = Depends(get_executor)):
+@app.post('/agent/run', tags=['agent'])
+async def agent_run(
+    body: AgentRunRequest,
+    response: Response,
+    key: AuthenticatedKey = Depends(require_agent_key),
+    session: Session = Depends(get_session),
+    client: ChatClient = Depends(get_chat_client),
+    executor: ToolExecutor = Depends(get_executor),
+    limiter: SlidingWindowLimiter = Depends(get_rate_limiter)
+):
     """Run one request through the model and the live tools, and record the run."""
+    if body.allow_writes and not key.allow_writes:
+        log_event('agent_rejected', reason='writes_not_permitted', key_id=key.id)
+        raise HTTPException(status_code=403, detail={'error': 'writes_not_permitted', 'message': 'This key may not send allow_writes=True'})
 
-    team_id = resolve_team_id(session, body.team_id)
+    if key.team_id and body.team_id and body.team_id != key.team_id:
+        log_event('agent_rejected', reason='team_not_permitted', key_id=key.id)
+        raise HTTPException(status_code=403, detail={'error': 'team_not_permitted', 'message': 'This key is bound to a different workspace.'})
+
+    try:
+        admitted = enforce_limits(session, key, limiter)
+    except RateLimitExceeded as exc:
+        log_event('agent_rejected', reason=f'{exc.scope}_limit', key_id=key.id, limit=exc.limit)
+        raise HTTPException(status_code=429, detail=exc.detail(), headers={'Retry-After': str(exc.retry_after_seconds)}) from exc
+    
+    _set_rate_headers(response, admitted)
+
+    team_id = resolve_team_id(session, key.team_id or body.team_id)
     runtime_context = {'session': session, 'team_id': team_id}
     policy = WritePolicy(allow_writes=body.allow_writes, allowed_tools=frozenset(body.write_tools) if body.write_tools is not None else None)
     trace = RunTrace()
@@ -158,10 +197,23 @@ async def agent_run(body: AgentRunRequest, session: Session = Depends(get_sessio
         logger.exception('Agent run failed')
 
     run_id = run_store.persist_run(
-        session, run_id=run_store.new_run_id(), prompt=body.prompt, trace=trace, status=status, model=client.model, provider=getattr(client, 'provider', None),
-        final_text=final_text, error_type=error_type, team_id=team_id, allow_writes=body.allow_writes, write_tools=body.write_tools, 
-        store_content=get_settings().agent_run_store_content
+        session,
+        run_id = run_store.new_run_id(),
+        prompt = body.prompt,
+        trace = trace,
+        status = status,
+        model = client.model,
+        provider = getattr(client, 'provider', None),
+        final_text = final_text,
+        error_type = error_type,
+        team_id = team_id,
+        api_key_id = key.id,
+        api_key_label = key.label,
+        allow_writes = body.allow_writes,
+        write_tools = body.write_tools,
+        store_content = get_settings().agent_run_store_content
     )
+    log_event('agent_run', key_id=key.id, label=key.label, run_id=run_id, status=status, duration_ms=round(trace.usage.duration_ms, 1))
 
     if result is None:
         raise HTTPException(status_code=502, detail='The model provider failed. Try again shortly.')
@@ -170,24 +222,24 @@ async def agent_run(body: AgentRunRequest, session: Session = Depends(get_sessio
 
 RUN_ID_PATTERN = r'^[0-9a-f]{32}$'
 
-@app.get('/agent/runs/{run_id}', tags=['agent'], dependencies=[Depends(require_agent_key)])
-async def get_agent_run(run_id: str = Path(pattern=RUN_ID_PATTERN), session: Session = Depends(get_session)):
-    run = run_store.get_run(session, run_id)
+@app.get('/agent/runs/{run_id}', tags=['agent'])
+async def get_agent_run(run_id: str = Path(pattern=RUN_ID_PATTERN), key: AuthenticatedKey = Depends(require_agent_key), session: Session = Depends(get_session)):
+    run = run_store.get_run(session, run_id, api_key_id=_scope(key))
 
     if run is None:
         raise HTTPException(status_code=404, detail='No such run.')
 
     return run_store.run_to_dict(run)
 
-@app.get('/agent/runs', tags=['agent'], dependencies=[Depends(require_agent_key)])
+@app.get('/agent/runs', tags=['agent'])
 async def list_agent_runs(limit: int = Query(default=20, ge=1, le=100), status: str | None = Query(default=None, pattern='^(completed|max_steps|failed)$'),
-    before: datetime | None = Query(default=None, description='Only runs created before this time.'), session: Session = Depends(get_session)
+    before: datetime | None = Query(default=None, description='Only runs created before this time.'), key: AuthenticatedKey = Depends(require_agent_key), session: Session = Depends(get_session)
 ):
-    runs = run_store.list_runs(session, limit=limit, status=status, before=before)
+    runs = run_store.list_runs(session, limit=limit, status=status, before=before, api_key_id=_scope(key))
     next_before = run_store._iso(runs[-1].created_at) if len(runs) == limit else None
 
     return {'runs': [run_store.run_summary(run) for run in runs], 'next_before': next_before}
 
-@app.get('/agent/stats', tags=['agent'], dependencies=[Depends(require_agent_key)])
-async def agent_stats(hours: int = Query(default=24, ge=1, le=720), session: Session = Depends(get_session)):
-    return run_store.stats(session, hours=hours)
+@app.get('/agent/stats', tags=['agent'])
+async def agent_stats(hours: int = Query(default=24, ge=1, le=720), key: AuthenticatedKey = Depends(require_agent_key), session: Session = Depends(get_session)):
+    return run_store.stats(session, hours=hours, api_key_id=_scope(key))
