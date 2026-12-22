@@ -58,7 +58,7 @@ def test_install_redirects_to_slack_with_expected_params(client: TestClient):
 
     assert str(url).startswith('https://slack.com/oauth/v2/authorize')
     assert params['client_id'] == '1234567890.0987654321'
-    assert params['scope'] == 'chat:write,channels:read'
+    assert params['scope'] == 'chat:write,channels:read,channels:history'
     assert params['redirect_uri'] == 'http://testserver/slack/oauth/callback'
     assert params['state']
 
