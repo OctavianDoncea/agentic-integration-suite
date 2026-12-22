@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, DateTime, Index, Integer, String, func
+from sqlalchemy import Boolean, Column, DateTime, Index, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 from agentic_suite.db import Base
 from agentic_suite.integrations.slack.crypto import EncryptedString
@@ -34,3 +34,24 @@ class SlackInstallation(Base):
             f'<SlackInstallation team_id={self.team_id!r} '
             f'needs_reauth={self.needs_reauth}>'
         )
+
+
+class SlackPostAttempt(Base):
+    """One intended Slack post, written down before it is sent."""
+    __tablename__ = 'slack_post_attempts'
+
+    id = Column(String(32), primary_key=True)
+    idempotency_key = Column(String(64), nullable=False, unique=True)
+    team_id = Column(String(32), nullable=False)
+    channel = Column(String(80), nullable=False)
+    channel_id = Column(String(32))
+    text_sha256 = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False, index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    first_seen_at = Column(DateTime(timezone=True))
+    last_seen_at = Column(DateTime(timezone=True))
+    slack_ts = Column(String(32))
+    last_error = Column(String(64))
+    run_id = Column(String(32))
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow, index=True)
