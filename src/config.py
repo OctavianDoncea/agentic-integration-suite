@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     groq_model_full: str = "openai/gpt-oss-120b"
     app_base_url: str = "http://localhost:8000"
     slack_bot_scopes: str = "chat:write,channels:read,channels:history"
+    slack_fault_lose_response: bool = False
     environment: Literal["development", "ci", "production"] = "development"
     log_level: str = "INFO"
     sql_echo: bool = False

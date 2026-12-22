@@ -14,6 +14,7 @@ FAKE_ENV = {
     "SLACK_CLIENT_SECRET": "test-client-secret",
     "SLACK_SIGNING_SECRET": "test-signing-secret",
     "SLACK_TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+    "SLACK_FAULT_LOSE_RESPONSE": "false",
     "DATABASE_URL": "postgresql+psycopg2://user:pass@localhost:5432/testdb",
     "APP_BASE_URL": "http://testserver",
     "ENVIRONMENT": "ci",
