@@ -10,12 +10,13 @@ alembic upgrade head
 
 ## Revisions
 
-| Revision | Table | What it stores |
+| Revision | Change | What it stores |
 |---|---|---|
 | `e15156ef9971` | `slack_installations` | One row per Slack workspace: team id, encrypted bot token, and whether the install needs reauth |
 | `132826ed6a8b` | `agent_runs` | One row per `POST /agent/run`: status, model, steps, token counts, and latency |
+| `67b3d9e3f533` | `agent_api_keys`, plus two columns on `agent_runs` | Hashed API keys, and which key made each run |
 
-`agent_runs.id` is a 32-character hex id. `created_at` and `status` are indexed. The list endpoint pages on `created_at`.
+`agent_runs.id` is a 32-character hex id. `created_at` and `status` are indexed. The list endpoint pages on `created_at`. After `67b3d9e3f533`, each run also stores `api_key_id` and `api_key_label`, and `ix_agent_runs_key_created` indexes `(api_key_id, created_at)` so a key's daily count and its own run list stay cheap. Runs recorded before that revision have those two columns null.
 
 Prompt text, the answer, and tool-argument values are written only when `AGENT_RUN_STORE_CONTENT` is true (the default). With it false, the row still keeps the prompt hash, statuses, token counts, latency, and argument names.
 
@@ -24,3 +25,19 @@ Recording a run is best-effort. If the insert fails, the request still returns i
 ```bash
 python -m agentic_suite.agents.run_store prune --days 30
 ```
+
+## API keys
+
+`agent_api_keys` stores a SHA-256 hash of the secret, never the secret itself. The id is 12 hex characters. The value the caller sends is `id.secret`, and it is shown once, at creation. `label` is unique and is not reused after a revoke. Revoking sets `revoked_at` and leaves the row, so past runs can still name the key that made them.
+
+A key can be limited to writes, bound to one Slack `team_id`, and given its own per-minute and daily limits. A null limit on the row means the process default (`AGENT_RATE_LIMIT_PER_MINUTE`, default 10; `AGENT_DAILY_RUN_LIMIT`, default 200). `0` means unlimited. `is_admin` lets that key read every run. Any other key reads only the runs it made.
+
+The older `AGENT_API_KEY` still authenticates. It is treated as key id `env`, with admin and write permission, and it uses the default limits. The agent endpoints are disabled (503) only when that variable is unset and no active database key exists.
+
+```bash
+python -m agentic_suite.agents.keys create --label demo --allow-writes --admin
+python -m agentic_suite.agents.keys list
+python -m agentic_suite.agents.keys revoke --label demo
+```
+
+The daily limit counts that key's `agent_runs` rows since UTC midnight, so it survives a restart. The per-minute limit is an in-process sliding window and resets when the process does.

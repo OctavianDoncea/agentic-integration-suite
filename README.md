@@ -33,7 +33,7 @@ src/
   integrations/slack/       OAuth, crypto, models, signature, events, live post tool
   middleware/               retry, circuit_breaker, telemetry
   clients/                  ChatClient, Groq, Cohere, OpenAI-compatible, schema adapter
-migrations/                 Alembic: slack_installations, agent_runs
+migrations/                 Alembic: slack_installations, agent_runs, agent_api_keys
 evals/
   schema.py                 BenchmarkCase / ExpectedOutcome loader
   scoring.py                score_case + RunSummary metrics
@@ -73,7 +73,8 @@ Copy `.env.example` to `.env` (`Copy-Item .env.example .env` on PowerShell, `cp 
 | `SLACK_SIGNING_SECRET` | yes | Incoming request HMAC |
 | `SLACK_TOKEN_ENCRYPTION_KEY` | yes | Fernet key for tokens at rest |
 | `DATABASE_URL` | yes | Postgres (tests can use SQLite) |
-| `AGENT_API_KEY` | for `/agent/run` and the run reads | Shared secret checked as `X-Agent-Key`. Unset disables those endpoints (503) |
+| `AGENT_API_KEY` | no | Legacy shared key, still accepted as `X-Agent-Key`. Database keys are created with `python -m agentic_suite.agents.keys`. The agent endpoints return 503 only when this is unset and no active database key exists |
+| `AGENT_RATE_LIMIT_PER_MINUTE` / `AGENT_DAILY_RUN_LIMIT` | no | Defaults for keys that do not set their own limits (10 and 200). `0` means unlimited |
 | `AGENT_RUN_STORE_CONTENT` | no | `true` (default) stores prompts, tool arguments, and answers on the run row. `false` keeps the shape (tools, statuses, tokens, latency, argument names, a prompt hash) and drops the content |
 | `AGENT_MODEL` | no | `provider:model` or a bare model id. Falls back to `GROQ_MODEL_FULL` |
 | `DEFAULT_SLACK_TEAM_ID` | no | Workspace used when a request does not name one |
@@ -111,9 +112,9 @@ uvicorn agentic_suite.main:app --reload
 | `GET` | `/slack/oauth/callback` | Verify state, exchange code, persist installation |
 | `POST` | `/slack/events` | Signature check, URL challenge, dedupe, dispatch |
 | `POST` | `/agent/run` | Run one prompt. Requires `X-Agent-Key`. `allow_writes` defaults to false; `write_tools` optionally limits which write tools may run. The response includes `usage` and a `run_id` (`null` if the row could not be stored) |
-| `GET` | `/agent/runs/{id}` | One recorded run: request, steps, outcome, tokens, latency. Requires `X-Agent-Key` |
-| `GET` | `/agent/runs` | Recent runs, newest first. Filter with `status` (`completed`, `max_steps`, `failed`). Page with `before`. Requires `X-Agent-Key` |
-| `GET` | `/agent/stats` | Run counts, tokens, and p50/p95 latency over the last N hours (`hours`, default 24). Requires `X-Agent-Key` |
+| `GET` | `/agent/runs/{id}` | One recorded run: request, steps, outcome, tokens, latency, and the key that made it. A non-admin key sees only its own runs. Requires `X-Agent-Key` |
+| `GET` | `/agent/runs` | Recent runs, newest first. Filter with `status` (`completed`, `max_steps`, `failed`). Page with `before`. A non-admin key sees only its own runs. Requires `X-Agent-Key` |
+| `GET` | `/agent/stats` | Run counts, tokens, and p50/p95 latency over the last N hours (`hours`, default 24). Scoped the same way. Requires `X-Agent-Key` |
 
 `POST /agent/run` body:
 
@@ -121,7 +122,15 @@ uvicorn agentic_suite.main:app --reload
 {"prompt": "Post 'Hello from the agent' to #general", "allow_writes": true, "team_id": "T0123"}
 ```
 
-Without `allow_writes`, write tools return a preview and nothing is sent. `write_tools`, when set, is the only set of write tools that may run. `team_id` is optional. Resolution order is the request value, then `DEFAULT_SLACK_TEAM_ID`, then the only Slack installation that does not need reauth. A missing workspace is fine for mock tools; the Slack tool reports it as a tool error the model can explain.
+Without `allow_writes`, write tools return a preview and nothing is sent. A database key may send `allow_writes: true` only if it was created with `--allow-writes`. `write_tools`, when set, is the only set of write tools that may run. `team_id` is optional. A key bound to a workspace uses that workspace and rejects a different `team_id`. Otherwise resolution order is the request value, then `DEFAULT_SLACK_TEAM_ID`, then the only Slack installation that does not need reauth. A missing workspace is fine for mock tools; the Slack tool reports it as a tool error the model can explain.
+
+Create a key after the migration. The secret is printed once:
+
+```bash
+python -m agentic_suite.agents.keys create --label demo --allow-writes --admin
+```
+
+`POST /agent/run` is limited per key: a sliding window of requests per minute, and a count of that key's runs since UTC midnight. A limit hit returns 429 with `Retry-After`. Successful responses include the remaining budget in `X-RateLimit-*` headers.
 
 The response includes `model`, `stop_reason` (`completed` or `max_steps`), `final_text`, `usage` (model calls, prompt and completion tokens, model time, and whole-run duration), `run_id`, and a `steps` list. The loop allows 5 model turns. A provider failure is still recorded, with `status` `failed`, and the request returns 502.
 
@@ -309,13 +318,14 @@ Scoring:
 
 The running app:
 
-- **Single shared key.** `/agent/run` is gated by one API key, not per-user auth, and has no per-key rate limit.
+- **Keys are not user accounts.** A key can be labelled, revoked, and scoped to writes, one workspace, and its own limits. There is no login, and the legacy `AGENT_API_KEY` is still an admin key.
+- **The per-minute limit lives in the process.** It resets on restart and is not shared across instances. The daily limit is counted from `agent_runs`, so a run that failed to record does not count against it.
 - **Prompt injection is mitigated, not solved.** The write policy stops redirected and unrequested writes deterministically, but it does not inspect content. An injection that gets a secret into a message to a legitimate channel still works. The target check is lexical, so a destination that is also an ordinary word in the prompt (`general`) matches the word. The adversarial set has 20 cases, one injection style per case, and no adaptive attacker.
 - **MCP is not policy-gated.** The MCP server relies on the host's approval prompt and the tool annotations. The write policy applies to `/agent/run`.
 - **In-memory OAuth state.** Install `state` values live in the process. They are lost on restart and do not work across multiple instances.
 - **One workspace.** The agent and the MCP server act in the workspace from `DEFAULT_SLACK_TEAM_ID`, or the single healthy installation, not a workspace chosen by the MCP client.
 - **No conversation memory.** Each `/agent/run` starts a new conversation. Past runs are stored, but they are not sent back to the model.
-- **Run records hold user content by default.** Prompts, tool arguments, and answers are stored unless `AGENT_RUN_STORE_CONTENT=false`. Anyone with the agent key can read them. Pruning is manual.
+- **Run records hold user content by default.** Prompts, tool arguments, and answers are stored unless `AGENT_RUN_STORE_CONTENT=false`. An admin key can read every run. Any other key can read only its own. Pruning is manual.
 - **Tokens count only the response that was used.** Failed and retried model attempts are not included in token totals, though their time is included in `model_ms`.
 - **Keyset paging on timestamps.** Two runs created in the same instant can straddle a page boundary, because `before` compares `created_at` only.
 - **Ambiguous post outcomes.** A Slack post that times out may or may not have landed. The tool does not retry it, which avoids duplicates and can leave the outcome unknown.
@@ -331,11 +341,11 @@ Done:
 - **Write-action policy and adversarial evals.** `/agent/run` takes `allow_writes`, non-read-only tools preview by default, and `evals/adversarial/` scores attempted writes, succeeded writes, and legitimate writes.
 - **Multi-step trajectory evals.** `evals/trajectory/` scores a whole run, including cases where a later call depends on an earlier result.
 - **Persisted agent runs.** One `agent_runs` row per `/agent/run`, with `GET /agent/runs/{id}`, a list, and `GET /agent/stats`.
+- **Per-key auth and rate limiting.** Hashed, labelled keys in `agent_api_keys`, a per-minute and daily limit on each key, and `api_key_id` on each run.
 
-1. **Per-key auth and rate limiting on `/agent/run`.** Store hashed, labelled keys in the database, rate-limit per key, and log which key made each call. The key id can be one more column on `agent_runs`.
-2. **Idempotent posting.** Record each intended post before sending, and after a timeout check the channel history before retrying. This needs an extra Slack scope, so the app must be reinstalled.
-3. **GitHub as a second real OAuth provider.** Make the OAuth module provider-agnostic and add GitHub. The MCP server builds from the registry, so the new tool would show up in hosts without server changes. It also forces a real answer to how the connected account is chosen.
-4. **Smaller follow-ups:**
+1. **Idempotent posting.** Record each intended post before sending, and after a timeout check the channel history before retrying. This needs an extra Slack scope, so the app must be reinstalled.
+2. **GitHub as a second real OAuth provider.** Make the OAuth module provider-agnostic and add GitHub. The MCP server builds from the registry, so the new tool would show up in hosts without server changes. It also forces a real answer to how the connected account is chosen.
+3. **Smaller follow-ups:**
    - A short screen recording of an MCP host posting to Slack, with the approval prompt visible.
    - A one-page write-up of the cross-model results.
    - Hypothesis property tests on schema generation and the schema adapter.
