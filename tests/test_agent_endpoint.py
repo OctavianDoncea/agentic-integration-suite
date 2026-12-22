@@ -4,11 +4,13 @@ import re
 from collections.abc import Iterator
 from fastapi.testclient import TestClient
 from agentic_suite.agents.executor import ToolExecutor
+from agentic_suite.agents.limits import SlidingWindowLimiter
 from agentic_suite.agents.registry import build_live_registry
+from agentic_suite.agents.keys import create_key, revoke_key
 from agentic_suite.config import get_settings
 from agentic_suite.db import get_session
-from agentic_suite.main import app, get_chat_client, get_executor
-from tests.fakes import TEST_BOT_TOKEN, FakeChatClient, FakeSlackFactory, no_sleep, text_response, tool_call_response
+from agentic_suite.main import app, get_chat_client, get_executor, get_rate_limiter
+from tests.fakes import TEST_BOT_TOKEN, TEST_TEAM_ID, FakeChatClient, FakeSlackFactory, no_sleep, text_response, tool_call_response
 
 AGENT_KEY = 'test-agent-key'
 
@@ -30,9 +32,11 @@ def wire(slack_session, slack_factory) -> Iterator[dict]:
         base_context={'slack_client_factory': slack_factory},
         sleep=no_sleep,
     )
+    limiter = SlidingWindowLimiter()
     app.dependency_overrides[get_session] = lambda: slack_session
     app.dependency_overrides[get_executor] = lambda: executor
     app.dependency_overrides[get_chat_client] = lambda: holder['client']
+    app.dependency_overrides[get_rate_limiter] = lambda: limiter
     yield holder
     app.dependency_overrides.clear()
 
@@ -54,7 +58,7 @@ def content_off(monkeypatch):
     monkeypatch.undo()
     get_settings.cache_clear()
 
-def scripted_post(wire):
+def scripted_post(wire, key: str | None = AGENT_KEY, **extra):
     """One run that posts to #general, so there's something to read back."""
     wire['client'] = FakeChatClient(
         [
@@ -62,7 +66,7 @@ def scripted_post(wire):
             text_response('Posted to #general.'),
         ]
     )
-    return post({'prompt': 'Tell #general we shipped', 'allow_writes': True})
+    return post({'prompt': 'Tell #general we shipped', 'allow_writes': True, **extra}, key=key)
 
 def test_disabled_without_a_configured_key(wire):
     wire['client'] = FakeChatClient([])
@@ -231,3 +235,120 @@ def test_stats_cover_recent_runs(agent_key, wire):
     assert stats['runs'] == 1
     assert stats['by_status'] == {'completed': 1}
     assert stats['duration_ms_p50'] is not None
+
+def make_key(session, label='demo', **kwargs) -> str:
+    return create_key(session, label=label, **kwargs)[1]
+
+def test_a_database_key_authenticates_and_the_run_records_it(wire, slack_session):
+    key = make_key(slack_session, allow_writes=True)
+    response = scripted_post(wire, key=key)
+
+    assert response.status_code == 200
+    record = get(f"/agent/runs/{response.json()['run_id']}", key=key).json()
+    assert record['api_key']['label'] == 'demo'
+
+def test_a_wrong_secret_for_a_real_id_is_a_401_not_a_503(wire, slack_session):
+    key = make_key(slack_session)
+    key_id = key.split('.')[0]
+
+    assert post({'prompt': 'hi'}, key=f'{key_id}.wrong').status_code == 401
+    assert post({'prompt': 'hi'}, key=None).status_code == 401
+
+def test_a_revoked_key_stops_working(wire, slack_session):
+    key = make_key(slack_session, allow_writes=True)
+    assert scripted_post(wire, key=key).status_code == 200
+
+    revoke_key(slack_session, 'demo')
+    make_key(slack_session, label='other')
+    assert scripted_post(wire, key=key).status_code == 401
+
+def test_a_key_that_cannot_write_gets_a_403_before_the_model_is_called(wire, slack_session):
+    key = make_key(slack_session)  # allow_writes defaults to False
+    response = scripted_post(wire, key=key)
+
+    assert response.status_code == 403
+    assert response.json()['detail']['error'] == 'writes_not_permitted'
+    assert wire['client'].requests == []
+
+def test_a_key_that_cannot_write_can_still_run_read_only(wire, slack_session):
+    key = make_key(slack_session)
+    response = scripted_post(wire, key=key, allow_writes=False)
+
+    assert response.status_code == 200
+    assert response.json()['steps'][0]['status'] == 'preview'
+
+def test_the_per_minute_limit_returns_a_429_with_retry_after(wire, slack_session):
+    key = make_key(slack_session, allow_writes=True, rate_limit_per_minute=2)
+
+    first = scripted_post(wire, key=key)
+    second = scripted_post(wire, key=key)
+    rejected = FakeChatClient([])
+    wire['client'] = rejected
+    third = post({'prompt': 'Tell #general we shipped', 'allow_writes': True}, key=key)
+
+    assert [first.status_code, second.status_code, third.status_code] == [200, 200, 429]
+    assert first.headers['X-RateLimit-Limit'] == '2'
+    assert [first.headers['X-RateLimit-Remaining'], second.headers['X-RateLimit-Remaining']] == ['1', '0']
+    assert third.json()['detail']['error'] == 'rate_limited'
+    assert 1 <= int(third.headers['Retry-After']) <= 60
+    assert rejected.requests == []
+
+def test_limits_are_per_key(wire, slack_session):
+    busy = make_key(slack_session, label='busy', allow_writes=True, rate_limit_per_minute=1)
+    other = make_key(slack_session, label='other', allow_writes=True, rate_limit_per_minute=1)
+
+    assert scripted_post(wire, key=busy).status_code == 200
+    assert scripted_post(wire, key=busy).status_code == 429
+    assert scripted_post(wire, key=other).status_code == 200
+
+def test_the_daily_cap_is_counted_from_recorded_runs(wire, slack_session):
+    key = make_key(slack_session, allow_writes=True, daily_run_limit=1)
+
+    assert scripted_post(wire, key=key).status_code == 200
+    second = scripted_post(wire, key=key)
+
+    assert second.status_code == 429
+    assert second.json()['detail']['error'] == 'daily_limit_reached'
+    assert int(second.headers['Retry-After']) > 0
+
+def test_keys_only_see_their_own_runs(wire, slack_session):
+    alice = make_key(slack_session, label='alice', allow_writes=True)
+    bob = make_key(slack_session, label='bob', allow_writes=True)
+    admin = make_key(slack_session, label='admin', is_admin=True)
+
+    run_id = scripted_post(wire, key=alice).json()['run_id']
+
+    assert get(f'/agent/runs/{run_id}', key=alice).status_code == 200
+    assert get(f'/agent/runs/{run_id}', key=bob).status_code == 404
+    assert get(f'/agent/runs/{run_id}', key=admin).status_code == 200
+
+    assert len(get('/agent/runs', key=alice).json()['runs']) == 1
+    assert get('/agent/runs', key=bob).json()['runs'] == []
+    assert get('/agent/stats', key=bob).json()['runs'] == 0
+    assert get('/agent/stats', key=admin).json()['runs'] == 1
+
+def test_a_key_bound_to_a_workspace_cannot_act_in_another(wire, slack_session):
+    key = make_key(slack_session, allow_writes=True, team_id=TEST_TEAM_ID)
+
+    wrong = scripted_post(wire, key=key, team_id='T-SOMEONE-ELSE')
+    assert wrong.status_code == 403
+    assert wrong.json()['detail']['error'] == 'team_not_permitted'
+
+    assert scripted_post(wire, key=key).status_code == 200
+
+def test_using_a_key_records_when_it_was_last_used(wire, slack_session):
+    from agentic_suite.agents.models import AgentApiKey
+
+    key = make_key(slack_session, allow_writes=True)
+    scripted_post(wire, key=key)
+
+    slack_session.expire_all()
+    assert slack_session.query(AgentApiKey).one().last_used_at is not None
+
+
+def test_the_legacy_key_still_works_and_is_recorded_as_env(agent_key, wire):
+    response = scripted_post(wire)
+    record = get(f"/agent/runs/{response.json()['run_id']}").json()
+
+    assert response.status_code == 200
+    assert record['api_key'] == {'id': 'env', 'label': 'env'}

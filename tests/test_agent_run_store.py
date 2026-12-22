@@ -200,3 +200,15 @@ def test_the_table_is_registered_with_the_metadata():
     from agentic_suite.db import Base
 
     assert 'agent_runs' in Base.metadata.tables
+
+def test_runs_can_be_scoped_to_the_key_that_made_them(slack_session):
+    mine = record(slack_session, api_key_id='k1', api_key_label='mine')
+    theirs = record(slack_session, api_key_id='k2', api_key_label='theirs')
+
+    assert get_run(slack_session, mine, api_key_id='k1').id == mine
+    assert get_run(slack_session, theirs, api_key_id='k1') is None
+    assert get_run(slack_session, theirs).id == theirs
+
+    assert [run.id for run in list_runs(slack_session, api_key_id='k1')] == [mine]
+    assert stats(slack_session, hours=24, now=NOW, api_key_id='k2')['runs'] == 1
+    assert run_to_dict(get_run(slack_session, mine))['api_key'] == {'id': 'k1', 'label': 'mine'}

@@ -114,7 +114,7 @@ def main(argv: list[str] | None = None) -> None:
 
     create = commands.add_parser('create', help='Create a key. The key is shown once.')
     create.add_argument('--label', required=True)
-    create.add_argument('--allow_writes', action='store_true', help='May send allow_writes=True.')
+    create.add_argument('--allow-writes', action='store_true', help='May send allow_writes=True.')
     create.add_argument('--admin', action='store_true', help='May read every run, not just its own.')
     create.add_argument('--team', default=None, help='Bind the key to one Slack workspace id.')
     create.add_argument('--rpm', type=int, default=None, help='Requests per minute (0 = unlimited).')
